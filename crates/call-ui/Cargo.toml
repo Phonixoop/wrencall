@@ -1,0 +1,18 @@
+[package]
+name = "call-ui"
+description = "WrenCall — serverless P2P voice chat (GPUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wrencall"
+path = "src/main.rs"
+
+[dependencies]
+call-net = { path = "../call-net" }
+call-audio = { path = "../call-audio" }
+gpui.workspace = true
+async-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

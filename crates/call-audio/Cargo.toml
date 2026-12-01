@@ -1,0 +1,12 @@
+[package]
+name = "call-audio"
+description = "Capture, Opus codec and playout pipeline built on cpal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opus-rs.workspace = true
+cpal.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

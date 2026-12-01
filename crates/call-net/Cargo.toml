@@ -1,0 +1,18 @@
+[package]
+name = "call-net"
+description = "Serverless P2P audio session built on str0m (WebRTC)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+str0m.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+flate2.workspace = true
+rand.workspace = true
+if-addrs.workspace = true
+async-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
