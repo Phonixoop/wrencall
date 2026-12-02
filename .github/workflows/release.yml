@@ -1,0 +1,220 @@
+# Release pipeline for WrenCall (Windows / GPUI desktop app).
+#
+# Triggers:
+#   * push of a tag matching `v*` (e.g. v0.1.0)
+#   * manual run via workflow_dispatch (tag derived from [workspace.package] version)
+#
+# Produces three release assets (names are a hard contract with the in-app updater):
+#   wrencall-windows-x86_64.zip          -> contains wrencall.exe at the ZIP ROOT
+#   wrencall.exe                         -> bare binary, convenience download
+#   wrencall-windows-x86_64.zip.sha256   -> "<lowercase sha256>  wrencall-windows-x86_64.zip"
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Needed to create a release / upload assets with GITHUB_TOKEN.
+permissions:
+  contents: write
+
+# Never run two releases for the same tag at once, and never cancel a half-done
+# release (a cancelled upload would leave a partial release behind).
+concurrency:
+  group: "release-${{ github.ref_name }}"
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental artifacts are useless in CI and bloat the cache for large GPUI builds.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release:
+    name: Build and publish (Windows x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # `edition = "2024"` in the workspace requires a recent stable toolchain.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Guard the asset-name contract: `windows-latest` is x86_64-pc-windows-msvc.
+      # If the runner host ever changes, the asset would be mislabelled, so fail loudly.
+      - name: Verify build host target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hostLine = (& rustc -vV) | Select-String -Pattern '^host:\s*(.+)$'
+          if (-not $hostLine) { throw 'Could not determine rustc host triple.' }
+          $hostTriple = $hostLine.Matches[0].Groups[1].Value.Trim()
+          Write-Host "rustc host triple: $hostTriple"
+          if ($hostTriple -ne 'x86_64-pc-windows-msvc') {
+            throw "Expected host x86_64-pc-windows-msvc but got $hostTriple; asset names would be wrong."
+          }
+
+      # Caches ~/.cargo and target/; the GPUI build is expensive to repeat.
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: "release-windows-x86_64"
+          cache-on-failure: true
+
+      # `--locked`: Cargo.lock is committed, CI must never re-resolve dependencies.
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release --locked -p call-ui
+
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            # Tag trigger: use the pushed tag verbatim.
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            # Manual run: derive `v<version>` from [workspace.package] in the root Cargo.toml.
+            $inWorkspacePackage = $false
+            $version = $null
+            foreach ($line in (Get-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'))) {
+              if ($line -match '^\s*\[(?<section>.+?)\]\s*$') {
+                $inWorkspacePackage = ($Matches['section'] -eq 'workspace.package')
+              }
+              elseif ($inWorkspacePackage -and -not $version -and $line -match '^\s*version\s*=\s*"(?<version>[^"]+)"') {
+                $version = $Matches['version']
+              }
+            }
+            if (-not $version) { throw 'Could not read version from [workspace.package] in Cargo.toml.' }
+            $tag = "v$version"
+          }
+          if ($tag -notmatch '^v.+$') { throw "Refusing to release with unexpected tag '$tag'." }
+          Write-Host "Release tag: $tag"
+
+          # Append BOM-less UTF-8: a leading BOM can upset the runner's $GITHUB_OUTPUT parser.
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "tag=$tag`n", $utf8NoBom)
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # `pwsh` ships System.IO.Compression.ZipFile preloaded; Windows PowerShell
+          # does not. Load it explicitly so the step is not runner-version dependent.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'target/release/wrencall.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing build output: $exe" }
+
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          $staging = Join-Path $dist 'staging'
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+
+          # Stage the exe alone, then zip the *directory contents* so wrencall.exe
+          # ends up at the archive root. CreateFromDirectory(includeBaseDirectory:
+          # false) is used instead of Compress-Archive so the layout is unambiguous
+          # (no nesting under "staging/").
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $staging 'wrencall.exe') -Force
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $dist 'wrencall.exe') -Force
+
+          $zipPath = Join-Path $dist 'wrencall-windows-x86_64.zip'
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($staging, $zipPath)
+
+          # Hard assertion: the updater expects the exe at the zip root.
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $archive.Dispose()
+          }
+          Write-Host "ZIP entries: $($entries -join ', ')"
+          if ($entries -notcontains 'wrencall.exe') {
+            throw "wrencall.exe is not at the root of $zipPath (entries: $($entries -join ', '))"
+          }
+          if ($entries.Count -ne 1) {
+            throw "Unexpected extra entries in $zipPath (entries: $($entries -join ', '))"
+          }
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          $zipPath = Join-Path $dist 'wrencall-windows-x86_64.zip'
+          $checksumPath = Join-Path $dist 'wrencall-windows-x86_64.zip.sha256'
+
+          # Get-FileHash returns uppercase; the updater compares lowercase hex.
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          # Exactly "<hash>  <filename>" (sha256sum layout), no BOM, no trailing newline
+          # so a strict equality check on the file contents also succeeds.
+          $content = "$hash  wrencall-windows-x86_64.zip"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($checksumPath, $content, $utf8NoBom)
+
+          Write-Host "SHA-256: $hash"
+          Get-ChildItem -LiteralPath $dist -File |
+            Select-Object Name, Length |
+            Format-Table -AutoSize |
+            Out-String |
+            Write-Host
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          # `gh` picks this up automatically; the runner's gh is preinstalled and authenticated.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $assets = @(
+            (Join-Path $env:GITHUB_WORKSPACE 'dist/wrencall-windows-x86_64.zip'),
+            (Join-Path $env:GITHUB_WORKSPACE 'dist/wrencall.exe'),
+            (Join-Path $env:GITHUB_WORKSPACE 'dist/wrencall-windows-x86_64.zip.sha256')
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset)) { throw "Missing release asset: $asset" }
+          }
+
+          # Re-runs (or a re-tag) must not fail: update the existing release instead.
+          # PowerShell 7 turns a native command's stderr into a terminating error under
+          # ErrorActionPreference=Stop, so relax it for this expected-to-fail probe.
+          $savedEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:RELEASE_TAG --json tagName *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $savedEap
+
+          if ($releaseExists) {
+            Write-Host "Release $($env:RELEASE_TAG) already exists, uploading assets with --clobber."
+            gh release upload $env:RELEASE_TAG @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed.' }
+          } else {
+            $ghArgs = @(
+              'release', 'create', $env:RELEASE_TAG,
+              '--title', "WrenCall $($env:RELEASE_TAG)",
+              '--generate-notes'
+            )
+            # Only a manual run can produce a tag that does not exist yet; pin it to
+            # the commit that was actually built.
+            if ($env:GITHUB_REF_TYPE -ne 'tag') {
+              $ghArgs += @('--target', $env:GITHUB_SHA)
+            }
+            $ghArgs += $assets
+
+            gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }
+          }
+
+          $url = gh release view $env:RELEASE_TAG --json url --jq '.url'
+          Write-Host "Release URL: $url"
+          "Release published: $url" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

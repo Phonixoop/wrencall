@@ -176,7 +176,6 @@ struct OpenOutput {
     ring: Ring,
     resampler: Resampler,
     channels: usize,
-    rate: u32,
     used_name: String,
 }
 
@@ -242,7 +241,6 @@ fn open_output(
         ring,
         resampler: Resampler::new(TARGET_RATE, rate),
         channels,
-        rate,
         used_name: used,
     })
 }

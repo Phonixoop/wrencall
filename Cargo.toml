@@ -22,6 +22,16 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gpui = "0.2"
+semver = "1"
+sha2 = "0.10"
+# rustls (not native-tls) so HTTPS works with no system library; webpki roots
+# keep the trust store inside the binary. 3.0.x is the newest line whose
+# `ureq-proto` still uses base64 0.22 (the major the rest of the tree has), so
+# pinning here avoids compiling a second base64 for one small helper crate.
+ureq = { version = "~3.0.12", default-features = false, features = ["rustls", "gzip"] }
+# Only the deflate reader is needed; everything else (crypto, lzma, zstd) would
+# drag in a large tree we never use.
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 lto = "thin"

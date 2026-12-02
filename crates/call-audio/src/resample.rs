@@ -77,10 +77,10 @@ mod tests {
 
     #[test]
     fn streaming_state_is_continuous() {
-        // Two half blocks should produce (almost) exactly one full block.
+        // Two 10 ms input blocks should produce 20 ms at 48 kHz.
         let mut r = Resampler::new(44100, 48000);
         let a = r.process(&vec![0.1f32; 441]);
         let b = r.process(&vec![0.1f32; 441]);
-        assert!((a.len() + b.len() - 480).abs() <= 2);
+        assert!((a.len() + b.len()).abs_diff(960) <= 2);
     }
 }

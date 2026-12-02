@@ -10,7 +10,7 @@ pub mod devices;
 pub mod playout;
 pub mod resample;
 
-pub use devices::{device_names, Side};
+pub use devices::{Side, device_names};
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
@@ -32,6 +32,8 @@ pub enum AudioError {
     Device(#[from] cpal::DefaultStreamConfigError),
     #[error("cpal build error: {0}")]
     Build(#[from] cpal::BuildStreamError),
+    #[error("cpal play error: {0}")]
+    Play(#[from] cpal::PlayStreamError),
     #[error("unsupported sample format: {0:?}")]
     UnsupportedFormat(cpal::SampleFormat),
     #[error("codec error: {0}")]
@@ -103,30 +105,36 @@ impl AudioPipeline {
         let (event_tx, event_rx) = async_channel::unbounded();
         let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel(4);
 
-        // Capture stream is built eagerly so a missing microphone fails fast.
-        let (capture_stream, input_name) =
-            capture::build_capture_stream(None, Arc::clone(&controls), chunk_tx.clone())?;
-        let _ = event_tx.try_send(AudioEvent::DeviceStarted {
-            side: "input",
-            name: input_name,
-        });
-
-        // Playout thread owns the output stream (and honors output switches).
         let output_switch = playout::OutputSwitch::new();
-        let playout_thread = playout::spawn_playout_thread(
-            packets_rx,
-            Arc::clone(&controls),
-            output_switch.clone(),
-            event_tx.clone(),
-        );
+        let control_output_switch = output_switch.clone();
+        let control_controls = Arc::clone(&controls);
+        let control_events = event_tx.clone();
+        let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
 
-        let encoder_thread = capture::spawn_encoder_thread(chunk_rx, frames_tx);
-
-        // Control thread: owns the capture stream, honors device switches.
+        // CPAL streams are not Send: create, switch and drop capture on this
+        // thread. Only the startup result crosses back to the caller.
         let control_thread = std::thread::Builder::new()
             .name("call-ctl".into())
             .spawn(move || {
-                let mut stream = capture_stream;
+                let (capture_stream, input_name) = match capture::build_capture_stream(
+                    None,
+                    Arc::clone(&control_controls),
+                    chunk_tx.clone(),
+                ) {
+                    Ok(capture) => capture,
+                    Err(error) => {
+                        let _ = startup_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let mut stream = Some(capture_stream);
+                let _ = control_events.try_send(AudioEvent::DeviceStarted {
+                    side: "input",
+                    name: input_name,
+                });
+                if startup_tx.send(Ok(())).is_err() {
+                    return;
+                }
                 while let Ok(cmd) = command_rx.recv() {
                     match cmd {
                         AudioCommand::SetInputDevice(name) => {
@@ -135,18 +143,22 @@ impl AudioPipeline {
                             } else {
                                 Some(name)
                             };
-                            drop(stream); // stop current capture
-                            match capture::build_capture_stream(wanted.as_deref(), Arc::clone(&controls), chunk_tx.clone())
-                            {
+                            drop(stream.take()); // stop current capture
+                            match capture::build_capture_stream(
+                                wanted.as_deref(),
+                                Arc::clone(&control_controls),
+                                chunk_tx.clone(),
+                            ) {
                                 Ok((s, used)) => {
-                                    stream = s;
-                                    let _ = event_tx.try_send(AudioEvent::DeviceStarted {
+                                    stream = Some(s);
+                                    let _ = control_events.try_send(AudioEvent::DeviceStarted {
                                         side: "input",
                                         name: used,
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = event_tx.try_send(AudioEvent::Error(e.to_string()));
+                                    let _ =
+                                        control_events.try_send(AudioEvent::Error(e.to_string()));
                                 }
                             }
                         }
@@ -156,12 +168,23 @@ impl AudioPipeline {
                             } else {
                                 Some(name)
                             };
-                            output_switch.request(wanted);
+                            control_output_switch.request(wanted);
                         }
                     }
                 }
             })
             .expect("spawn audio control thread");
+
+        // Preserve synchronous startup errors without moving a CPAL stream.
+        if let Err(error) = startup_rx.recv().expect("audio control startup result") {
+            let _ = control_thread.join();
+            return Err(error);
+        }
+
+        // Start the remaining workers only after capture initialization succeeds.
+        let playout_thread =
+            playout::spawn_playout_thread(packets_rx, controls, output_switch, event_tx);
+        let encoder_thread = capture::spawn_encoder_thread(chunk_rx, frames_tx);
 
         Ok(Self {
             commands: command_tx,
