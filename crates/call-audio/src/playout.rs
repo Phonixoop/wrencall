@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cpal::traits::DeviceTrait;
+use cpal::traits::{DeviceTrait, StreamTrait};
 
 use crate::capture::FRAME_MS;
 use crate::devices::{find_device, Side};
@@ -49,7 +49,7 @@ impl OutputSwitch {
         *self.0.lock().expect("switch") = name;
     }
     fn take(&self) -> Option<Option<String>> {
-        self.0.lock().expect("switch").take()
+        Some(self.0.lock().expect("switch").take())
     }
 }
 
@@ -86,7 +86,7 @@ fn run_playout(
         name: out.used_name.clone(),
     });
 
-    let mut decoder = opus_rs::OpusDecoder::new(TARGET_RATE, 1)
+    let mut decoder = opus_rs::OpusDecoder::new(TARGET_RATE as i32, 1)
         .map_err(|e| AudioError::Codec(e.to_string()))?;
 
     let mut queue: VecDeque<Vec<u8>> = VecDeque::new();

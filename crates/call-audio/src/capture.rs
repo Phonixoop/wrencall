@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use cpal::traits::DeviceTrait;
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 
 use crate::devices::{find_device, Side};
@@ -89,7 +89,7 @@ pub fn spawn_encoder_thread(
         .name("call-enc".into())
         .spawn(move || {
             let mut encoder = match opus_rs::OpusEncoder::new(
-                TARGET_RATE,
+                TARGET_RATE as i32,
                 1,
                 opus_rs::Application::Voip,
             ) {

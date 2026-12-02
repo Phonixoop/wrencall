@@ -18,7 +18,7 @@ pub fn device_names(side: Side) -> Vec<String> {
         Side::Output => host.output_devices(),
     };
     if let Ok(devices) = devices {
-        for device in devices.flatten() {
+        for device in devices {
             if let Ok(name) = device.name() {
                 names.push(name);
             }
@@ -45,6 +45,5 @@ pub fn find_device(side: Side, name: Option<&str>) -> Option<cpal::Device> {
     };
     devices
         .ok()?
-        .flatten()
         .find(|d| d.name().ok().as_deref() == Some(name))
 }

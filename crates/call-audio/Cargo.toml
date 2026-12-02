@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-channel.workspace = true
 opus-rs.workspace = true
 cpal.workspace = true
 thiserror.workspace = true
